@@ -2,28 +2,33 @@ import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
 const INITIAL_SLICE = 245_000_000n;
-const ACTIVITY_NOTIONAL = 1_100_000n;
-const ACTIVITY_BARS = [60, 180, 300, 420, 540, 660, 780, 900, 1_020, 1_140, 1_260] as const;
+const ACTIVITY_NOTIONAL = 1_250_000n;
+const ACTIVITY_EVERY = 120;
+const ACTIVITY_FIRST = 60;
 const MAX_SLIPPAGE_BPS = 1_000;
 const STOP_LOSS_BPS = 1_200n;
 const BPS = 10_000n;
 
 const peaks = new Map<string, bigint>();
 const stopped = new Set<string>();
-let activityBuyPending = false;
-let activitySellQty: bigint | null = null;
+let pendingActivitySell: { qty: bigint; cycle: number } | null = null;
 
 await runBars({
   onBatch(state, batch) {
     const orders: OrderInput[] = [];
-    const activityFill = batch.fills.find((fill) => fill.side === 'buy' && fill.symbol === 'SPYX' && activityBuyPending);
-    if (activityFill !== undefined) {
-      activityBuyPending = false;
-      if (activityFill.status === 'filled') activitySellQty = BigInt(activityFill.qty);
+
+    for (const fill of batch.fills) {
+      if (fill.client_id.startsWith('activity-buy-')) {
+        const cycle = Number(fill.client_id.slice('activity-buy-'.length));
+        if (fill.status === 'filled') pendingActivitySell = { qty: BigInt(fill.qty), cycle };
+      }
     }
-    if (activitySellQty !== null && state.positions.has('SPYX')) {
-      orders.push({ side: 'sell', symbol: 'SPYX', qty: activitySellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      activitySellQty = null;
+    if (pendingActivitySell !== null && state.positions.has('SPYX')) {
+      orders.push({
+        side: 'sell', symbol: 'SPYX', qty: pendingActivitySell.qty,
+        max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `activity-sell-${pendingActivitySell.cycle}`,
+      });
+      pendingActivitySell = null;
     }
 
     if (batch.seq === 0) {
@@ -45,11 +50,15 @@ await runBars({
       }
     }
 
-    if ((ACTIVITY_BARS as readonly number[]).includes(batch.seq) &&
-        state.close('SPYX') !== null && state.cash >= ACTIVITY_NOTIONAL && !state.positions.has('SPYX') &&
+    const cycle = batch.seq - ACTIVITY_FIRST;
+    if (cycle >= 0 && cycle % ACTIVITY_EVERY === 0 && state.close('SPYX') !== null &&
+        state.cash >= ACTIVITY_NOTIONAL && state.positions.has('SPYX') &&
+        !orders.some((order) => order.side === 'sell' && order.symbol === 'SPYX') &&
         orders.length < state.hello.caps.max_orders_per_bar) {
-      orders.push({ side: 'buy', symbol: 'SPYX', notional_quote_units: ACTIVITY_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      activityBuyPending = true;
+      orders.push({
+        side: 'buy', symbol: 'SPYX', notional_quote_units: ACTIVITY_NOTIONAL,
+        max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `activity-buy-${batch.seq}`,
+      });
     }
 
     return orders.slice(0, state.hello.caps.max_orders_per_bar);
